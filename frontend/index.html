@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Office repairs assistant</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <header>
+    <h1><span class="logo">🛠️</span><span>Office Desk<small id="today"></small></span></h1>
+    <nav>
+      <button data-tab="chat" class="active">Chat</button>
+      <button data-tab="jobs">Jobs</button>
+      <button data-tab="approvals">Approvals <span id="pending-count"></span></button>
+      <button data-tab="history">History</button>
+    </nav>
+    <button id="new-chat">New chat</button>
+  </header>
+  <p id="error" role="alert" hidden></p>
+  <main>
+    <section id="chat" class="active">
+      <div id="messages" aria-live="polite"></div>
+      <form id="chat-form">
+        <div id="chosen"></div>
+        <div class="composer">
+          <label class="button" title="Attach photos or PDF">Attach
+            <input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg,.txt" multiple hidden>
+          </label>
+          <textarea id="input" rows="1" placeholder="What's happening at the office?"></textarea>
+          <button type="submit">Send</button>
+        </div>
+      </form>
+    </section>
+    <section id="jobs">
+      <h2>Outstanding actions</h2>
+      <div id="actions"></div>
+      <h2>Jobs</h2>
+      <div id="job-list"></div>
+    </section>
+    <section id="approvals"><div id="drafts"></div></section>
+    <section id="history">
+      <div id="entries"></div>
+    </section>
+  </main>
+  <script type="module" src="js/chat.js"></script>
+</body>
+</html>
