@@ -230,7 +230,7 @@ def test_phrased_reply_must_keep_the_citations(env):
     assert say(client, "AC status?")["reply"] == "It's booked for Friday [E1]."
     fake.queue += [Intent(intent="job_status", job_query="AC"),
                    "All done [E9]."]
-    assert "scheduled 2027-01-15" in say(client, "AC status?")["reply"]
+    assert "scheduled 2027-01-15" in say(client, "AC status now?")["reply"]
 
 
 def test_reply_streams_and_later_clarification_works(env):
@@ -300,3 +300,26 @@ def test_rejected_draft_can_be_rewritten_or_edited(env):
 def test_redact():
     assert "4821" not in redact("alarm code: 4821 and 9999")
     assert redact("Invoice 4821 is due") == "Invoice 4821 is due"
+
+
+def test_repeated_question_is_cached_until_the_log_changes(env):
+    client, fake, _ = env
+    seed(client, fake)
+    ask, intent = "lift status?", Intent(intent="job_status", supplier_name="Apex Lifts")
+    fake.queue.append(intent)
+    first = say(client, ask)["reply"]
+    # nothing queued, so any model call would fail the chat
+    assert say(client, ask)["reply"] == first and say(client, "Lift status")["reply"] == first
+    log(client, fake, "Lift done", job_title="Lift repair", supplier_name="Apex Lifts", status="completed")
+    fake.queue.append(intent)
+    assert say(client, ask)["reply"] != first
+
+
+def test_file_request_keeps_the_topic(env):
+    client, fake, _ = env
+    seed(client, fake)
+    fake.queue.append(Intent(intent="job_status", supplier_name="Apex Lifts"))
+    about = say(client, "lift status?")["sources"]
+    fake.queue.append(Intent(intent="show_files"))
+    reply = say(client, "show me open invoice")
+    assert "no file" in reply["reply"] and reply["sources"] == about

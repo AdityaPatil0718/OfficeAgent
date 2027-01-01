@@ -6,3 +6,6 @@ data/uploads/
 data/sent_messages.log
 data/log.example.json
 .env
+.vscode
+OfficeAgent.session.sql
+settings.json

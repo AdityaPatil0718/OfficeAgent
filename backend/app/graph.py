@@ -17,6 +17,11 @@ from .security import redact
 
 log = logging.getLogger("uvicorn.error")
 
+# only these are cached: they read, and never record or draft anything
+READS = ("job_status", "my_actions", "supplier_owes", "question", "show_files", "show_messages")
+CACHE_SIZE = 300
+UNSURE = "I couldn't back that up from the log, so I'd rather not guess."
+
 INTENT_PROMPT = """Classify the office user's latest message. Today is {today}.
 new_log: ANY statement or note to record: a call, booking, delay, completion, pasted email, or a
 to-do such as "Need to call them back about the invoice". If it is not a question and not a request
@@ -32,6 +37,7 @@ draft_message: asks to write OR send a message to a supplier (sending always nee
 clarification: answers the pending clarification shown below.
 other: greetings and unrelated requests.
 Resolve 'them' or 'it' from the recent conversation. Never guess between similar supplier names.
+Each job's history lists its entry codes, so a code like [E7] in the chat identifies the job.
 Set job_ids to the jobs the message is about ('air conditioning' = 'AC'). Jobs: {jobs}
 Pending clarification: {pending}"""
 
@@ -66,6 +72,9 @@ class State(TypedDict, total=False):
     draft: dict | None
     files: list[dict]
     attachments: list[str]  # files sent with the current message
+    focus: list[str]  # entry codes of the last topic talked about
+    ask: dict | None  # cache keys for the current question
+    hit: dict | None  # a cached answer to replay
 
 
 def cite(code: str) -> str:
@@ -74,6 +83,34 @@ def cite(code: str) -> str:
 
 def build_graph(services, mcp, checkpointer):
     providers, settings = services.providers, services.s
+    cache: dict[str, dict] = {}  # in memory: emptied by a restart
+
+    def key(*parts) -> str:
+        return json.dumps(parts)
+
+    def answered(reply, sources, pending, draft, files) -> dict:
+        message = AIMessage(reply, additional_kwargs={
+            "files": [f["id"] for f in files], "draft_id": draft["id"] if draft else None})
+        topic = {"focus": sources} if sources else {}  # a reply with no sources keeps the topic
+        return {"reply": reply, "sources": sources, "pending": pending, "draft": draft,
+                "files": files, "messages": [message], **topic}
+
+    async def cached(state: State) -> dict:
+        hit = state["hit"]
+        return answered(hit["reply"], hit["sources"], None, hit["draft"], hit["files"])
+
+    def remembering(node):
+        async def run(state: State) -> dict:
+            result = await node(state)
+            if (ask := state.get("ask")) and result["reply"] != UNSURE:
+                saved = {k: result[k] for k in ("reply", "sources", "draft", "files")}
+                # the second key makes an immediate repeat hit, when this reply is the context
+                for k in [*ask["keys"], key(*ask["stamp"], result["reply"])]:
+                    cache[k] = saved
+                while len(cache) > CACHE_SIZE:
+                    del cache[next(iter(cache))]
+            return result
+        return run
 
     async def call(tool: str, **args) -> dict:
         async with Client(mcp) as client:
@@ -92,10 +129,7 @@ def build_graph(services, mcp, checkpointer):
                     if set(job["history"]) & set(sources):
                         file_codes |= set(job["history"])
             files = await services.files_for_entries(list(file_codes))
-        message = AIMessage(reply, additional_kwargs={
-            "files": [f["id"] for f in files], "draft_id": draft["id"] if draft else None})
-        return {"reply": reply, "sources": sources, "pending": pending, "draft": draft,
-                "files": files, "messages": [message]}
+        return answered(reply, sources, pending, draft, files)
 
     def today() -> str:
         return settings.today().strftime("%A %d %B %Y")
@@ -129,9 +163,20 @@ def build_graph(services, mcp, checkpointer):
 
     async def analyze(state: State) -> dict:
         history = "\n".join(f"{m.type}: {redact(m.content)}" for m in state["messages"][-8:])
+        message = state["messages"][-1].content
+        words = " ".join(re.findall(r"\w+", message.lower()))
+        usable = bool(words) and not state.get("pending") and not state.get("attachments")
+        stamp = [words, str(settings.today()), await services.data_version()]
+        before = next((m.content for m in reversed(state["messages"][:-1]) if m.type == "ai"), "")
+        context_key = key(*stamp, before)
+        reset = {"draft": None, "files": [], "ask": None, "hit": None}
+        # same question in the same context, and nothing stored has changed: no model call at all
+        if usable and (hit := cache.get(context_key)):
+            return {**reset, "intent": {"intent": "cached"}, "hit": hit}
         get_stream_writer()({"status": "Reading that…"})
         pending = state.get("pending") or await services.open_clarification()
-        jobs = [{k: j[k] for k in ("id", "title", "supplier")} for j in await services.list_jobs()]
+        jobs = [{k: j[k] for k in ("id", "title", "supplier", "history")}
+                for j in await services.list_jobs()]
         intent = await providers.structured(
             Intent, INTENT_PROMPT.format(today=settings.today(), jobs=json.dumps(jobs),
                                          pending=json.dumps(pending) if pending else "none"), history)
@@ -141,10 +186,18 @@ def build_graph(services, mcp, checkpointer):
         # a message with files is recorded with them, unless it is for a supplier draft
         if state.get("attachments") and data["intent"] not in ("draft_message", "clarification"):
             data["intent"] = "new_log"
+        if usable and data["intent"] in READS:
+            # same question meaning the same thing later on: reuse the answer after classifying
+            intent_key = key(*stamp, data["intent"], sorted(data["job_ids"]), data["supplier_name"],
+                             data["job_query"],
+                             state.get("focus") if data["intent"] == "show_files" else None)
+            if hit := cache.get(intent_key):
+                return {**reset, "intent": {"intent": "cached"}, "hit": hit, "pending": pending}
+            reset["ask"] = {"stamp": stamp, "keys": [context_key, intent_key]}
         get_stream_writer()({"status": {
             "new_log": "Noting that down…", "draft_message": "Drafting your message…",
             "question": "Digging through the log…"}.get(data["intent"], "Checking your jobs…")})
-        return {"intent": data, "pending": pending, "draft": None, "files": []}
+        return {**reset, "intent": data, "pending": pending}
 
     async def new_log(state: State) -> dict:
         result = await call("ingest_log_entry", text=state["messages"][-1].content,
@@ -262,17 +315,29 @@ def build_graph(services, mcp, checkpointer):
         cited = sorted(codes_in(text))
         unknown = text.replace("\u2019", "'").lower().startswith("i don't have that")
         if set(cited) - allowed or not (cited or unknown):
-            return await out("I couldn't back that up from the log, so I'd rather not guess.")
+            return await out(UNSURE)
         return await out(text, cited)
 
     async def show_files(state: State) -> dict:
         intent = state["intent"]
         jobs = (await call("get_job_status", job_ids=intent.get("job_ids") or None,
                            query=intent.get("job_query") or intent.get("supplier_name")))["jobs"]
+        named = any(intent.get(k) for k in ("job_ids", "job_query", "supplier_name"))
+        focus = state.get("focus") or []
+        if focus and (not named or not jobs):  # "show me the invoice": stay on the last topic
+            jobs = [j for j in await services.list_jobs() if set(j["history"]) & set(focus)]
+            named = False
         with_files = [j for j in jobs if await services.files_for_entries(j["history"])]
         codes = [c for j in with_files for c in j["history"]]
         if not with_files:
-            return await out("No files are attached to that yet. Use Attach to add one.", file_codes=[])
+            history = {c for j in jobs for c in j["history"]}
+            topic = [c for c in focus if c in history] or ([j["source"] for j in jobs] if named else focus)
+            entries = [e for e in await services.entries() if e["code"] in topic][:3]
+            if not entries:
+                return await out("No files are attached to that yet. Use Attach to add one.", file_codes=[])
+            lines = "\n".join(f"- {e['text']} {cite(e['code'])}" for e in entries)
+            return await out("There's no file attached for that yet. Here's what the log says:\n"
+                             f"{lines}", [e["code"] for e in entries], file_codes=[])
         titles = ", ".join(j["title"] for j in with_files)
         return await out(f"Here's what's attached for **{titles}**:", file_codes=codes)
 
@@ -327,8 +392,9 @@ def build_graph(services, mcp, checkpointer):
              "clarification": clarification, "other": other}
     graph = StateGraph(State)
     graph.add_node("analyze", analyze)
+    nodes["cached"] = cached
     for name, node in nodes.items():
-        graph.add_node(name, node)
+        graph.add_node(name, remembering(node) if name in READS else node)
         graph.add_edge(name, END)
     graph.add_edge(START, "analyze")
     graph.add_conditional_edges("analyze", lambda s: s["intent"]["intent"], list(nodes))

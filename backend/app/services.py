@@ -8,6 +8,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import text as sql
 from sqlalchemy import func, select, text
 
 from . import database as db
@@ -60,6 +61,15 @@ def state_of(job: db.Job) -> dict:
 class Services:
     def __init__(self, sessions, providers, settings: Settings):
         self.sessions, self.providers, self.s = sessions, providers, settings
+
+    async def data_version(self) -> str:
+        """Changes whenever any stored fact does, including writes by the import script."""
+        columns = ",".join(
+            "(SELECT md5(coalesce(string_agg(r, '' ORDER BY r), '')) FROM (SELECT "
+            f"(to_jsonb(t) - 'indexed' - 'index_attempts')::text AS r FROM {name} t) s)"
+            for name in db.Base.metadata.tables)
+        async with self.sessions() as session:
+            return "".join((await session.execute(sql(f"SELECT {columns}"))).one())
 
     # ---------------- suppliers ----------------
     async def match_suppliers(self, session, name: str,
