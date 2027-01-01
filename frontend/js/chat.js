@@ -93,11 +93,11 @@ form.addEventListener("submit", (event) => {
   input.focus();
   const mine = add("human", text || `Attached: ${files.map((f) => f.name).join(", ")}`);
   const waiting = add("ai", "");
-  const status = (label) => {
-    const dots = el("div", undefined, "dots");
-    dots.append(el("i"), el("i"), el("i"), el("span", label));
-    waiting.replaceChildren(dots);
-  };
+  const dots = el("div", undefined, "dots");
+  dots.setAttribute("role", "status");
+  dots.setAttribute("aria-label", "Replying");
+  dots.append(el("i"), el("i"), el("i"));
+  waiting.replaceChildren(dots); // stays until the reply's first words arrive
 
   const failed = (reason) => {
     waiting.classList.remove("writing");
@@ -115,7 +115,7 @@ form.addEventListener("submit", (event) => {
 
   const onEvent = (event) => {
     const follow = nearBottom(); // don't drag the reader down if they scrolled up
-    if (event.type === "status") status(event.text);
+    if (event.type === "status") return;
     else if (event.type === "text") {
       waiting.classList.add("writing");
       waiting.replaceChildren(markdown(event.text));

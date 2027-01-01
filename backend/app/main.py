@@ -11,7 +11,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from pydantic import BaseModel, Field
 from psycopg import AsyncConnection
@@ -19,7 +19,7 @@ from psycopg.rows import dict_row
 
 from . import database as db
 from .config import BACKEND_DIR, get_settings
-from .graph import build_graph
+from .graph import build_graph, small_talk
 from .mcp_server import build_mcp
 from .security import configure_tracing, redact
 from .services import Services
@@ -140,12 +140,27 @@ def create_app(settings=None, providers=None) -> FastAPI:
             finally:
                 logging.getLogger("uvicorn.error").info("Reply took %.1fs", time.perf_counter() - started)
 
+    async def save_turn(graph, inputs, config, reply: str) -> None:
+        async with locks[config["configurable"]["thread_id"]]:
+            try:
+                await graph.aupdate_state(
+                    config, {"messages": [*inputs["messages"], AIMessage(reply)]}, as_node="other")
+            except Exception:
+                log.exception("Could not save the greeting")
+
     @app.post("/api/chat")
     async def chat(body: ChatIn, request: Request):
         """Streams one JSON object per line: status, text (so far), then done or error."""
         inputs, config = await prepare(body, request.app.state.services)
         queue: asyncio.Queue = asyncio.Queue()
-        task = asyncio.create_task(run_graph(request.app.state.graph, inputs, config, queue.put_nowait))
+        graph = request.app.state.graph
+        reply = None if inputs["attachments"] else small_talk(body.message, settings.office_user)
+        if reply:  # answer first, save to the chat history afterwards
+            queue.put_nowait({"type": "done", "reply": reply, "sources": [], "draft": None, "files": []})
+            work = save_turn(graph, inputs, config, reply)
+        else:
+            work = run_graph(graph, inputs, config, queue.put_nowait)
+        task = asyncio.create_task(work)
         running.add(task)
         task.add_done_callback(running.discard)
 

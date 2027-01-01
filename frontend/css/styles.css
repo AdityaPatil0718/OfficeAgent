@@ -49,7 +49,6 @@ section.active { display:block; }
 .dots { display:flex; gap:5px; align-items:center; color:var(--muted); }
 .dots i { width:7px; height:7px; border-radius:50%; background:var(--accent); animation:bounce 1s infinite; }
 .dots i:nth-child(2) { animation-delay:.15s; } .dots i:nth-child(3) { animation-delay:.3s; }
-.dots span { margin-left:6px; font-size:13px; }
 
 #welcome { margin:auto; text-align:center; max-width:560px; animation:rise .4s ease-out; }
 #welcome h2 { font-size:28px; margin:8px 0 0; }

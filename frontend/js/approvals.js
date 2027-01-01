@@ -59,6 +59,8 @@ export function draftCard(draft, onDone) {
     no.onclick = () => decide(false);
     row.append(yes, no, add);
     card.append(row, el("div", "Awaiting approval. Nothing has been sent.", "muted"));
+    if (current.flagged?.length)
+      card.append(el("div", `⚠️ Check these numbers, they aren't from your records: ${current.flagged.join(", ")}`, "muted"));
   };
   const reviseOptions = (current) => {
     const row = el("div", undefined, "row");

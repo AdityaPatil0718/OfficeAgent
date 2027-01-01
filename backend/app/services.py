@@ -12,6 +12,7 @@ from sqlalchemy import text as sql
 from sqlalchemy import func, select, text
 
 from . import database as db
+from .guardrails import numbers, unsupported_numbers
 from .config import Settings
 from .dates import leading_date
 from .schemas import Draft, Extraction
@@ -61,6 +62,7 @@ def state_of(job: db.Job) -> dict:
 class Services:
     def __init__(self, sessions, providers, settings: Settings):
         self.sessions, self.providers, self.s = sessions, providers, settings
+        self.flagged: dict[str, list[str]] = {}  # draft id -> unsupported numbers; in memory
 
     async def data_version(self) -> str:
         """Changes whenever any stored fact does, including writes by the import script."""
@@ -415,10 +417,11 @@ class Services:
             "from the supplier (see open_actions); do not just repeat news the supplier gave us. "
             "Mention attachments only if 'attachments' lists them. "
             "Never include access codes or passwords." + no_files,
-            json.dumps({"request": redact(instructions), "jobs": jobs[:3],
+            facts := json.dumps({"request": redact(instructions), "jobs": jobs[:3],
                         "open_actions": open_actions, "today": str(self.s.today()),
                         "attachments": [f["name"] for f in files]}))
         subject, body = redact(draft.subject), redact(draft.body)
+        flagged = unsupported_numbers(f"{subject} {body}", f"{facts} {supplier.name}")
         claims_missing_file = not files and bool(re.search(r"\b(attached|enclosed)\b", body, re.I))
         async with self.sessions.begin() as session:
             row = db.MessageApproval(
@@ -427,9 +430,10 @@ class Services:
                 content_hash=content_hash(subject, body, attached))
             session.add(row)
             await session.flush()
+        self.flagged[str(row.id)] = flagged
         return {"status": "awaiting_approval", "id": str(row.id), "to": supplier.name,
                 "subject": subject, "body": body, "content_hash": row.content_hash, "files": files,
-                "claims_missing_file": claims_missing_file,
+                "claims_missing_file": claims_missing_file, "flagged": flagged,
                 "sources": [j["source"] for j in jobs[:3]]}
 
     async def revise_draft(self, draft_id: str, subject: str | None, body: str | None) -> dict:
@@ -452,12 +456,17 @@ class Services:
                 Draft,
                 f"{task} It is from {self.s.office_user} to {supplier.name}. Never include access "
                 "codes. Mention attachments only if 'attachments' lists files.",
-                json.dumps({"subject": redact(subject or row.subject),
+                facts := json.dumps({"subject": redact(subject or row.subject),
                             "body": redact(body if edited else row.draft_content),
                             "attachments": names}))
             row.subject, row.draft_content = redact(draft.subject), redact(draft.body)
             row.content_hash = content_hash(row.subject, row.draft_content, row.attachments)
             row.status, row.created_at = "pending", datetime.now(timezone.utc)
+            written = f"{row.subject} {row.draft_content}"
+            # a rewrite keeps earlier warnings; text the user edited themselves does not
+            kept = [] if edited else [n for n in self.flagged.get(draft_id, []) if n in numbers(written)]
+            self.flagged[draft_id] = sorted(
+                {*kept, *unsupported_numbers(written, f"{facts} {supplier.name}")}, key=int)
         return next(d for d in await self.list_drafts() if d["id"] == draft_id)
 
     async def list_drafts(self) -> list[dict]:
@@ -467,7 +476,7 @@ class Services:
                     db.Supplier, db.MessageApproval.supplier_id == db.Supplier.id)
                 .order_by(db.MessageApproval.created_at.desc()))).all()
         return [{"id": str(m.id), "to": name, "subject": m.subject, "body": m.draft_content,
-                 "content_hash": m.content_hash, "status": m.status,
+                 "content_hash": m.content_hash, "status": m.status, "flagged": self.flagged.get(str(m.id), []),
                  "files": await self.files(m.attachments)} for m, name in rows]
 
     async def set_attachments(self, draft_id: str, ids: list[str]) -> dict:
