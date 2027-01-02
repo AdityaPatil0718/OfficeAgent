@@ -51,7 +51,7 @@ cd backend
 python -m venv .venv && source .venv/bin/activate    # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env                      # add your Gemini key; Pinecone and LangSmith are optional
-python -m scripts.import_log ../data/log.json        # your entries, see log.example.json
+python -m scripts.import_log ../data/sample_log.json        # your entries, see log.example.json
 python run.py                             # use this, not the uvicorn command (Windows)
 ```
 
