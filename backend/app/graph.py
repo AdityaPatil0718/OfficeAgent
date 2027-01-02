@@ -89,6 +89,7 @@ class State(TypedDict, total=False):
     reply: str
     sources: list[str]
     draft: dict | None
+    drafts: list[dict]  # further message cards, when several are asked for
     files: list[dict]
     attachments: list[str]  # files sent with the current message
     focus: list[str]  # entry codes of the last topic talked about
@@ -107,22 +108,24 @@ def build_graph(services, mcp, checkpointer):
     def key(*parts) -> str:
         return json.dumps(parts)
 
-    def answered(reply, sources, pending, draft, files) -> dict:
+    def answered(reply, sources, pending, draft, files, drafts=()) -> dict:
         message = AIMessage(reply, additional_kwargs={
-            "files": [f["id"] for f in files], "draft_id": draft["id"] if draft else None})
+            "files": [f["id"] for f in files], "draft_id": draft["id"] if draft else None,
+            "draft_ids": [d["id"] for d in drafts]})
         topic = {"focus": sources} if sources else {}  # a reply with no sources keeps the topic
         return {"reply": reply, "sources": sources, "pending": pending, "draft": draft,
-                "files": files, "messages": [message], **topic}
+                "drafts": list(drafts), "files": files, "messages": [message], **topic}
 
     async def cached(state: State) -> dict:
         hit = state["hit"]
-        return answered(hit["reply"], hit["sources"], hit.get("pending"), hit["draft"], hit["files"])
+        return answered(hit["reply"], hit["sources"], hit.get("pending"), hit["draft"], hit["files"],
+                        hit.get("drafts", []))
 
     def remembering(node):
         async def run(state: State) -> dict:
             result = await node(state)
             if (ask := state.get("ask")) and result["reply"] != UNSURE:
-                saved = {k: result[k] for k in ("reply", "sources", "draft", "files")}
+                saved = {k: result[k] for k in ("reply", "sources", "draft", "drafts", "files")}
                 # the second key makes an immediate repeat hit, when this reply is the context
                 for k in [*ask["keys"], key(*ask["stamp"], result["reply"])]:
                     cache[k] = saved
@@ -136,7 +139,8 @@ def build_graph(services, mcp, checkpointer):
             result = await client.call_tool(tool, {k: v for k, v in args.items() if v is not None})
         return result.structured_content
 
-    async def out(reply: str, sources=None, pending=None, draft=None, file_codes=None) -> dict:
+    async def out(reply: str, sources=None, pending=None, draft=None, file_codes=None,
+                  drafts=()) -> dict:
         reply = redact(reply)
         sources = list(dict.fromkeys(sources or []))
         if draft:
@@ -150,7 +154,7 @@ def build_graph(services, mcp, checkpointer):
                     if set(job["history"]) & set(sources):
                         file_codes |= set(job["history"])
             files = await services.files_for_entries(list(file_codes))
-        return answered(reply, sources, pending, draft, files)
+        return answered(reply, sources, pending, draft, files, drafts)
 
     def today() -> str:
         return settings.today().strftime("%A %d %B %Y")
@@ -192,7 +196,7 @@ def build_graph(services, mcp, checkpointer):
         checked = time.perf_counter()
         before = next((m.content for m in reversed(state["messages"][:-1]) if m.type == "ai"), "")
         context_key = key(*stamp, before)
-        reset = {"draft": None, "files": [], "ask": None, "hit": None}
+        reset = {"draft": None, "drafts": [], "files": [], "ask": None, "hit": None}
         if not state.get("attachments") and (refusal := blocked(message)):
             return {**reset, "intent": {"intent": "cached"}, "hit": {
                 "reply": refusal, "sources": [], "draft": None, "files": [],
@@ -373,15 +377,24 @@ def build_graph(services, mcp, checkpointer):
     async def show_messages(state: State) -> dict:
         message = state["messages"][-1].content.lower()
         sent_only = bool(re.search(r"\bsent\b", message))
-        found = (await call("get_messages", supplier=state["intent"].get("supplier_name"),
-                            sent_only=sent_only))["messages"]
+        everything = bool(re.search(r"\b(all|every|messages|drafts)\b", message))
+        supplier = state["intent"].get("supplier_name")
+        # "all messages" is not limited to whoever was discussed last, only to a supplier named now
+        if everything and supplier and not set(re.findall(r"\w+", supplier.lower())) & set(
+                re.findall(r"\w+", message)):
+            supplier = None
+        found = (await call("get_messages", supplier=supplier, sent_only=sent_only))["messages"]
         if not found:
             what = "sent any messages" if sent_only else "drafted any messages"
             return await out(f"I can't find one: you haven't {what} that match.", file_codes=[])
+        if everything:
+            what = "sent (simulated) messages" if sent_only else "messages and drafts"
+            count = f"all **{len(found)}** {what}" if len(found) > 1 else f"your only one of your {what}"
+            return await out(f"Here are {count}, newest first.", draft=found[0], drafts=found[1:])
         latest = found[0]
         state_text = {"simulated_sent": "sent (simulated)", "pending": "still waiting for your approval",
                       "rejected": "rejected"}[latest["status"]]
-        more = f" There are {len(found) - 1} more under **Approvals**." if len(found) > 1 else ""
+        more = f" There are {len(found) - 1} more; ask for all of them." if len(found) > 1 else ""
         return await out(f"Here's your latest message to **{latest['to']}**, {state_text}.{more}",
                          draft=latest)
 

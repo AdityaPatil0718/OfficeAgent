@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import math
+import re
 import time
 
 from .config import Settings
@@ -9,21 +10,65 @@ from .config import Settings
 log = logging.getLogger("uvicorn.error")
 
 
+class MissingKey(RuntimeError):
+    pass
+
+
+class LocalVectors:
+    """Chroma on disk, used when there is no Pinecone key."""
+
+    def __init__(self, settings: Settings):
+        import chromadb
+
+        client = chromadb.PersistentClient(
+            path=str(settings.storage_dir / "vectors"),
+            settings=chromadb.Settings(anonymized_telemetry=False))
+        # we pass Gemini embeddings ourselves, so Chroma downloads no model
+        self.entries = client.get_or_create_collection(
+            "entries", embedding_function=None, metadata={"hnsw:space": "cosine"})
+
+    def upsert(self, entry_id: str, vector: list[float], text: str, metadata: dict):
+        self.entries.upsert(ids=[entry_id], embeddings=[vector], documents=[text], metadatas=[metadata])
+
+    def query(self, vector: list[float], top_k: int) -> list[str]:
+        if not self.entries.count():
+            return []
+        return self.entries.query(query_embeddings=[vector], n_results=top_k, include=[])["ids"][0]
+
+
+def keyword_order(query: str, docs: list[str]) -> list[int]:
+    """A simple local stand-in for the reranker: shared words first, otherwise keep the order."""
+    words = {w for w in re.findall(r"\w+", query.lower()) if len(w) > 2}
+    return sorted(range(len(docs)),
+                  key=lambda i: -len(words & set(re.findall(r"\w+", docs[i].lower()))))
+
+
 class Providers:
     def __init__(self, settings: Settings):
         from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
         from pinecone import Pinecone
 
-        if not settings.gemini_api_key or not settings.pinecone_api_key:
-            raise RuntimeError("Set GEMINI_API_KEY and PINECONE_API_KEY in backend/.env")
         self.s = settings
-        self.llm = ChatGoogleGenerativeAI(model=settings.model, api_key=settings.gemini_api_key)
-        self.embeddings = GoogleGenerativeAIEmbeddings(
-            model=settings.embedding, api_key=settings.gemini_api_key)
-        self.pc = Pinecone(api_key=settings.pinecone_api_key)
-        self._index = None
+        self.ready = bool(settings.gemini_api_key.strip())  # the app starts without it
+        self.llm = self.embeddings = None
+        if self.ready:
+            self.llm = ChatGoogleGenerativeAI(model=settings.model, api_key=settings.gemini_api_key)
+            self.embeddings = GoogleGenerativeAIEmbeddings(
+                model=settings.embedding, api_key=settings.gemini_api_key)
+        else:
+            log.warning("GEMINI_API_KEY is not set: the chat cannot answer until you add it")
+        self._index = self.local = self.pc = None
+        if settings.use_local_vectors:
+            self.local = LocalVectors(settings)
+        else:
+            self.pc = Pinecone(api_key=settings.pinecone_api_key)
+
+    def _need_model(self):
+        if not self.ready:
+            raise MissingKey("Add GEMINI_API_KEY to backend/.env, then restart the app.")
 
     async def structured(self, schema, system: str, user: str):
+        self._need_model()
         model = self.llm.with_structured_output(schema, method="json_schema")
         started = time.perf_counter()
         result = await model.ainvoke([("system", system), ("human", user)])
@@ -32,6 +77,7 @@ class Providers:
 
     async def stream(self, system: str, user: str):
         """Yield the reply piece by piece as Gemini writes it."""
+        self._need_model()
         started = time.perf_counter()
         async for chunk in self.llm.astream([("system", system), ("human", user)]):
             if chunk.text:
@@ -58,6 +104,7 @@ class Providers:
         return self._index
 
     def _dense(self, text: str, task: str) -> list[float]:
+        self._need_model()
         vector = self.embeddings.embed_documents(
             [text], task_type=task, output_dimensionality=self.s.embedding_dimension)[0]
         # gemini-embedding-001 output below 3072 dimensions is not normalised
@@ -71,6 +118,9 @@ class Providers:
         return {"indices": list(item["sparse_indices"]), "values": list(item["sparse_values"])}
 
     def _upsert(self, entry_id: str, text: str, metadata: dict):
+        if self.local:
+            self.local.upsert(entry_id, self._dense(text, "RETRIEVAL_DOCUMENT"), text, metadata)
+            return
         vector = {"id": entry_id, "values": self._dense(text, "RETRIEVAL_DOCUMENT"),
                   "metadata": metadata}
         sparse = self._sparse(text, "passage")
@@ -98,6 +148,9 @@ class Providers:
 
     async def search(self, text, top_k=20):
         started = time.perf_counter()
+        if self.local:
+            dense = await asyncio.to_thread(self._dense, text, "RETRIEVAL_QUERY")
+            return await asyncio.to_thread(self.local.query, dense, top_k)
         dense, sparse = await asyncio.gather(
             asyncio.to_thread(self._dense, text, "RETRIEVAL_QUERY"),
             asyncio.to_thread(self._sparse, text, "query"))
@@ -106,4 +159,6 @@ class Providers:
         return ids
 
     async def rerank(self, query, docs, top_n=5):
+        if self.local:
+            return keyword_order(query, docs)[:top_n]
         return await asyncio.to_thread(self._rerank, query, docs, top_n)

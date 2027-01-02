@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     rerank_model: str = "bge-reranker-v2-m3"
     sparse_model: str = "pinecone-sparse-english-v0"
 
-    database_url: str = "postgresql://postgres:postgres@localhost:5432/office_agent"
+    database_url: str = ""  # blank: local SQLite files in storage_dir
 
     app_api_token: str = ""  # if set, the API requires it in the X-API-Token header
     office_timezone: str = "Asia/Kolkata"
@@ -39,18 +39,23 @@ class Settings(BaseSettings):
     def blank_is_none(cls, v):
         return v or None
 
-    @field_validator("database_url", mode="before")
-    @classmethod
-    def blank_database_url(cls, v):
-        return v or "postgresql://postgres:postgres@localhost:5432/office_agent"
-
     @field_validator("pinecone_index_name")
     @classmethod
     def lowercase_index(cls, v):
         return v.lower().replace("_", "-")  # Pinecone rejects uppercase names
 
     @property
+    def use_sqlite(self) -> bool:
+        return not self.database_url.strip()
+
+    @property
+    def use_local_vectors(self) -> bool:
+        return not self.pinecone_api_key.strip()
+
+    @property
     def sqlalchemy_url(self) -> str:
+        if self.use_sqlite:
+            return "sqlite+aiosqlite:///" + (self.storage_dir / "office.db").as_posix()
         return "postgresql+psycopg://" + self.database_url.split("://", 1)[1]
 
     @property

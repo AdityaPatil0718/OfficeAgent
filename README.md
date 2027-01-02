@@ -47,11 +47,10 @@ stateDiagram-v2
 ## Run it
 
 ```bash
-docker compose up -d                      # PostgreSQL
 cd backend
 python -m venv .venv && source .venv/bin/activate    # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env                      # add your Gemini, Pinecone and LangSmith keys
+cp .env.example .env                      # add your Gemini key; Pinecone and LangSmith are optional
 python -m scripts.import_log ../data/log.json        # your entries, see log.example.json
 python run.py                             # use this, not the uvicorn command (Windows)
 ```
@@ -68,6 +67,30 @@ with that name already exists with another metric or size, delete it or pick a n
 Set `TODAY_OVERRIDE=2027-01-18` in `.env`, then `python -m scripts.import_log ../data/sample_log.json`
 (or type the entries in chat; a leading date such as `Tue 12 Jan` is read as the entry date).
 Leave `TODAY_OVERRIDE` empty to use the real date.
+
+## Running without a database or Pinecone
+
+Each setting in `backend/.env` is decided on its own. A blank one gets local storage, created in
+`data/` on first start; a provided one is used instead.
+
+| `DATABASE_URL` | `PINECONE_API_KEY` | Database | Vector search |
+|---|---|---|---|
+| blank | blank | Local SQLite | Local Chroma |
+| provided | blank | Your PostgreSQL | Local Chroma |
+| blank | provided | Local SQLite | Pinecone |
+| provided | provided | Your PostgreSQL | Pinecone |
+
+Local SQLite is `office.db` and `chat_memory.db`. Local Chroma is `vectors/`, and it ranks results by
+shared words instead of using the reranker. No server.
+
+The startup log says which ones are in use. `GEMINI_API_KEY` is still needed to answer; without it
+the app starts and tells you to add it.
+
+- Switching database later starts empty: nothing is copied across.
+- Switching between Chroma and Pinecone: run
+  `UPDATE log_entries SET indexed = false, index_attempts = 0;` so entries are indexed again.
+- Local mode is for one running app. Stop the server before running `scripts.import_log`.
+- A `DATABASE_URL` that is set but unreachable stops startup; it never falls back silently.
 
 ## Tables
 

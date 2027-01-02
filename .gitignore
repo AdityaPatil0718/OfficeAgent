@@ -8,4 +8,6 @@ data/log.example.json
 .env
 .vscode
 OfficeAgent.session.sql
-settings.json
+settings.jsondata/office.db*
+data/chat_memory.db*
+data/vectors/

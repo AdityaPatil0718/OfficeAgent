@@ -124,7 +124,8 @@ form.addEventListener("submit", (event) => {
       waiting.classList.remove("writing");
       waiting.replaceChildren(markdown(event.reply), fileList(files.length ? [] : event.files));
       if (event.draft) {
-        waiting.after(draftCard(event.draft, loadDrafts));
+        const cards = [event.draft, ...(event.drafts || [])];
+        waiting.after(...cards.map((d) => draftCard(d, loadDrafts)));
         loadDrafts();
       }
     }
@@ -178,8 +179,10 @@ async function restore() {
   const [history, drafts] = await Promise.all([api(`/api/sessions/${sessionId}/messages`), loadDrafts()]);
   for (const message of history) {
     add(message.role, message.text, message.files);
-    const draft = drafts.find((d) => d.id === message.draft_id);
-    if (draft) messages.append(draftCard(draft, loadDrafts));
+    for (const id of [message.draft_id, ...(message.draft_ids || [])]) {
+      const draft = drafts.find((d) => d.id === id);
+      if (draft) messages.append(draftCard(draft, loadDrafts));
+    }
   }
   if (!history.length) welcome();
   scrollDown();
