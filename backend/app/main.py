@@ -21,6 +21,7 @@ from . import database as db
 from .config import BACKEND_DIR, get_settings
 from .graph import build_graph, small_talk
 from .mcp_server import build_mcp
+from .providers import MissingKey
 from .security import configure_tracing, redact
 from .services import Services
 
@@ -55,6 +56,26 @@ class DecisionIn(BaseModel):
     content_hash: str
 
 
+@asynccontextmanager
+async def chat_memory(settings):
+    """LangGraph's conversation memory, in the same kind of database as the rest."""
+    if settings.use_sqlite:
+        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+        async with AsyncSqliteSaver.from_conn_string(str(settings.storage_dir / "chat_memory.db")) as saver:
+            await saver.setup()
+            yield saver
+        return
+    # the chat-memory tables go in their own schema, away from the app's tables
+    async with await AsyncConnection.connect(
+            settings.psycopg_url, autocommit=True, prepare_threshold=0, row_factory=dict_row) as conn:
+        await conn.execute("CREATE SCHEMA IF NOT EXISTS langgraph")
+        await conn.execute("SET search_path TO langgraph")
+        saver = AsyncPostgresSaver(conn)
+        await saver.setup()
+        yield saver
+
+
 def create_app(settings=None, providers=None) -> FastAPI:
     settings = settings or get_settings()
 
@@ -66,26 +87,24 @@ def create_app(settings=None, providers=None) -> FastAPI:
             live = Providers(settings)
         else:
             live = providers
+        uvlog = logging.getLogger("uvicorn.error")
+        uvlog.info("Database: %s", f"local SQLite in {settings.storage_dir}" if settings.use_sqlite
+                   else "PostgreSQL (DATABASE_URL)")
+        uvlog.info("Vector search: %s", "local Chroma" if settings.use_local_vectors else "Pinecone")
         engine, sessions = db.make_sessionmaker(settings.sqlalchemy_url)
         services = Services(sessions, live, settings)
 
         async def worker():
             while True:
                 try:
-                    await services.index_pending()
+                    if getattr(live, "ready", True):
+                        await services.index_pending()
                 except Exception:
                     log.exception("Indexing worker error")
                 await asyncio.sleep(5)
 
         await db.init_db(engine)
-        # LangGraph's chat-memory tables go in their own schema, away from the app's tables
-        async with await AsyncConnection.connect(
-                settings.psycopg_url, autocommit=True, prepare_threshold=0,
-                row_factory=dict_row) as conn:
-            await conn.execute("CREATE SCHEMA IF NOT EXISTS langgraph")
-            await conn.execute("SET search_path TO langgraph")
-            saver = AsyncPostgresSaver(conn)
-            await saver.setup()
+        async with chat_memory(settings) as saver:
             app.state.services = services
             app.state.graph = build_graph(services, build_mcp(services), saver)
             task = asyncio.create_task(worker())
@@ -133,7 +152,9 @@ def create_app(settings=None, providers=None) -> FastAPI:
                         state = data
                     else:
                         emit({"type": "text" if "text" in data else "status", **data})
-                emit({"type": "done", **{k: state.get(k) for k in ("reply", "sources", "draft", "files")}})
+                emit({"type": "done", **{k: state.get(k) for k in ("reply", "sources", "draft", "drafts", "files")}})
+            except MissingKey as exc:
+                emit({"type": "error", "text": str(exc)})
             except Exception:
                 log.exception("Chat failed")
                 emit({"type": "error", "text": "I hit a snag with that one. Check the server log."})
@@ -181,7 +202,8 @@ def create_app(settings=None, providers=None) -> FastAPI:
         services = request.app.state.services
         return [{"role": m.type, "text": redact(m.content),
                  "files": await services.files(m.additional_kwargs.get("files", [])),
-                 "draft_id": m.additional_kwargs.get("draft_id")}
+                 "draft_id": m.additional_kwargs.get("draft_id"),
+                 "draft_ids": m.additional_kwargs.get("draft_ids", [])}
                 for m in snapshot.values.get("messages", [])]
 
     @app.get("/api/jobs")

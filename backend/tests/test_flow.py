@@ -16,12 +16,13 @@ from sqlalchemy import select
 from app import database as db
 from app import guardrails
 from app.config import Settings
+from app.providers import LocalVectors, keyword_order
 from app.main import create_app
 from app.schemas import Action, Draft, Extraction, Intent, JobUpdate
 from app.security import redact
 
 URL = os.getenv("TEST_DATABASE_URL")
-pytestmark = pytest.mark.skipif(not URL, reason="TEST_DATABASE_URL not set")
+URL = URL or ""  # blank runs everything on local SQLite
 
 
 class Fake:
@@ -61,8 +62,9 @@ async def reset():
 
 @pytest.fixture
 def env(tmp_path):
-    asyncio.run(reset())
-    settings = Settings(database_url=URL, today_override="2027-01-18", storage_dir=tmp_path,
+    if URL:
+        asyncio.run(reset())
+    settings = Settings(database_url=URL, pinecone_api_key="", today_override="2027-01-18", storage_dir=tmp_path,
                         app_api_token="t")
     fake = Fake()
     with TestClient(create_app(settings, fake), headers={"X-API-Token": "t"}) as client:
@@ -351,3 +353,24 @@ def test_greeting_needs_no_model_and_is_kept_in_history(env):
             break
         time.sleep(0.05)
     assert [m["role"] for m in history] == ["human", "ai"]
+
+
+def test_runs_with_no_database_url_or_api_keys(tmp_path):
+    """Real providers, local SQLite and Chroma; only a missing Gemini key stops answers."""
+    settings = Settings(database_url="", pinecone_api_key="", gemini_api_key="", storage_dir=tmp_path,
+                        app_api_token="")
+    with TestClient(create_app(settings)) as client:
+        assert client.get("/api/jobs").json() == []
+        reply = client.post("/api/chat", json={"session_id": "no-keys-chat", "message": "Log this"})
+        assert "GEMINI_API_KEY" in reply.text
+    assert (tmp_path / "office.db").exists() and (tmp_path / "chat_memory.db").exists()
+
+
+def test_local_vector_search_persists(tmp_path):
+    settings = Settings(pinecone_api_key="", storage_dir=tmp_path)
+    store = LocalVectors(settings)
+    assert store.query([1.0, 0.0], 5) == []
+    store.upsert("leak", [1.0, 0.0], "pantry leak", {"entry_code": "E3"})
+    store.upsert("lift", [0.0, 1.0], "lift inspection", {"entry_code": "E2"})
+    assert LocalVectors(settings).query([0.9, 0.1], 5) == ["leak", "lift"]
+    assert keyword_order("lift", ["pantry leak", "lift inspection"]) == [1, 0]

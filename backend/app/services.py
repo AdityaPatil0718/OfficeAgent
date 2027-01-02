@@ -62,10 +62,21 @@ def state_of(job: db.Job) -> dict:
 class Services:
     def __init__(self, sessions, providers, settings: Settings):
         self.sessions, self.providers, self.s = sessions, providers, settings
+        self.lock = asyncio.Lock()  # SQLite has no row locks, so writes take turns here
         self.flagged: dict[str, list[str]] = {}  # draft id -> unsupported numbers; in memory
 
     async def data_version(self) -> str:
         """Changes whenever any stored fact does, including writes by the import script."""
+        if self.s.use_sqlite:
+            digest = hashlib.md5()
+            async with self.sessions() as session:
+                for name, table in db.Base.metadata.tables.items():
+                    rows = (await session.execute(select(table))).mappings()
+                    digest.update(name.encode())
+                    for row in sorted(repr([v for k, v in r.items()
+                                            if k not in ("indexed", "index_attempts")]) for r in rows):
+                        digest.update(row.encode())
+            return digest.hexdigest()
         columns = ",".join(
             "(SELECT md5(coalesce(string_agg(r, '' ORDER BY r), '')) FROM (SELECT "
             f"(to_jsonb(t) - 'indexed' - 'index_attempts')::text AS r FROM {name} t) s)"
@@ -122,8 +133,9 @@ class Services:
             tz = ZoneInfo(self.s.office_timezone)
             written = leading_date(raw_text, self.s.today())  # 'Tue 12 Jan ...'
             entry_date = datetime.combine(written or self.s.today(), datetime.now(tz).time(), tz)
-        async with self.sessions.begin() as session:
-            await session.execute(text("SELECT pg_advisory_xact_lock(7421)"))  # unique E-codes
+        async with self.lock, self.sessions.begin() as session:
+            if not self.s.use_sqlite:  # unique E-codes across processes
+                await session.execute(text("SELECT pg_advisory_xact_lock(7421)"))
             if code is None:
                 codes = (await session.scalars(select(db.LogEntry.entry_code))).all()
                 numbers = [int(c[1:]) for c in codes if c[1:].isdigit()]
@@ -172,7 +184,7 @@ class Services:
                 Extraction, system, f"<entry>\n{redact(entry.raw_text)}\n</entry>")
 
         choices = {k.lower(): v for k, v in (supplier_choices or {}).items()}
-        async with self.sessions.begin() as session:
+        async with self.lock, self.sessions.begin() as session:
             entry = await session.get_one(db.LogEntry, eid, with_for_update=True)
             if entry.processing_status == "processed":
                 return {"status": "processed", "entry": entry.entry_code, "jobs": []}
@@ -502,7 +514,7 @@ class Services:
 
     async def decide_draft(self, draft_id: str, approve: bool, seen_hash: str) -> dict:
         """Only the authenticated REST endpoint calls this. It is deliberately not an agent tool."""
-        async with self.sessions.begin() as session:
+        async with self.lock, self.sessions.begin() as session:
             row = await session.get(db.MessageApproval, uuid.UUID(draft_id), with_for_update=True)
             if row is None:
                 raise LookupError("Draft not found")
@@ -533,25 +545,27 @@ class Services:
     # ---------------- Pinecone indexing (retried until it works) ----------------
     async def index_pending(self, limit: int = 20) -> int:
         done = 0
+        # no_autoflush: do not hold SQLite's write lock while waiting on the network
         async with self.sessions.begin() as session:
             entries = (await session.scalars(
                 select(db.LogEntry)
                 .where(db.LogEntry.indexed.is_(False), db.LogEntry.index_attempts < 10)
                 .order_by(db.LogEntry.index_attempts).limit(limit)
                 .with_for_update(skip_locked=True))).all()
-            for entry in entries:
-                try:
-                    metadata = {"entry_code": entry.entry_code,
-                                "date": entry.entry_date.date().isoformat()}
-                    if entry.job_id:
-                        job = await session.get_one(db.Job, entry.job_id)
-                        metadata["job_id"] = str(job.id)
-                        if job.supplier_id:
-                            metadata["supplier_id"] = str(job.supplier_id)
-                    await self.providers.upsert(str(entry.id), redact(entry.raw_text), metadata)
-                    entry.indexed = True
-                    done += 1
-                except Exception as exc:
-                    log.warning("Indexing %s failed: %s", entry.entry_code, exc)
-                    entry.index_attempts += 1
+            with session.no_autoflush:
+                for entry in entries:
+                    try:
+                        metadata = {"entry_code": entry.entry_code,
+                                    "date": entry.entry_date.date().isoformat()}
+                        if entry.job_id:
+                            job = await session.get_one(db.Job, entry.job_id)
+                            metadata["job_id"] = str(job.id)
+                            if job.supplier_id:
+                                metadata["supplier_id"] = str(job.supplier_id)
+                        await self.providers.upsert(str(entry.id), redact(entry.raw_text), metadata)
+                        entry.indexed = True
+                        done += 1
+                    except Exception as exc:
+                        log.warning("Indexing %s failed: %s", entry.entry_code, exc)
+                        entry.index_attempts += 1
         return done

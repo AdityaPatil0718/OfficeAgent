@@ -1,14 +1,37 @@
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, func
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, TypeDecorator, event, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from .config import get_settings
+
+JSONType = JSON().with_variant(JSONB(), "postgresql")
+
+
+class AwareDateTime(TypeDecorator):
+    """SQLite forgets time zones: store UTC there, and always hand back an aware value."""
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is not None and dialect.name == "sqlite" and value.tzinfo:
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is not None and value.tzinfo is None:
+            office = ZoneInfo(get_settings().office_timezone)
+            return value.replace(tzinfo=timezone.utc).astimezone(office)
+        return value
+
 
 class Base(DeclarativeBase):
-    type_annotation_map = {dict: JSONB, datetime: DateTime(timezone=True)}
+    type_annotation_map = {dict: JSONType, datetime: AwareDateTime}
 
 
 def pk() -> Mapped[uuid.UUID]:
@@ -103,14 +126,21 @@ class MessageApproval(Base):
     draft_content: Mapped[str] = mapped_column(Text)
     content_hash: Mapped[str]
     status: Mapped[str] = mapped_column(default="pending")
-    attachments: Mapped[list] = mapped_column(JSONB, default=list, server_default="[]")
+    attachments: Mapped[list] = mapped_column(JSONType, default=list, server_default="[]")
     created_at: Mapped[datetime] = now()
     approved_at: Mapped[datetime | None]
     sent_at: Mapped[datetime | None]
 
 
 def make_sessionmaker(url: str):
-    engine = create_async_engine(url, pool_pre_ping=True)
+    if url.startswith("sqlite"):
+        Path(url.split(":///", 1)[1]).parent.mkdir(parents=True, exist_ok=True)
+        engine = create_async_engine(url, connect_args={"timeout": 30})
+        # lets the app keep reading while something is being written
+        event.listen(engine.sync_engine, "connect",
+                     lambda conn, _: conn.cursor().execute("PRAGMA journal_mode=WAL"))
+    else:
+        engine = create_async_engine(url, pool_pre_ping=True)
     return engine, async_sessionmaker(engine, expire_on_commit=False)
 
 
