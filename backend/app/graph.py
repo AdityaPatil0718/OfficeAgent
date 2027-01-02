@@ -36,7 +36,8 @@ show_messages: asks to see, or asks about, a message already drafted or sent ('s
 message', 'what did I tell BrightPipe', 'did I send it?'). Set supplier_name if clear from context.
 show_files: asks to see photos, PDFs or other attached files.
 draft_message: asks to write OR send a message to a supplier (sending always needs approval later).
-clarification: answers the pending clarification shown below.
+clarification: ONLY a short reply picking one of the options in the pending clarification below.
+A request (draft, show, status, question) that merely names a supplier is NOT a clarification.
 other: greetings and unrelated requests.
 Resolve 'them' or 'it' from the recent conversation. Never guess between similar supplier names.
 Each job's history lists its entry codes, so a code like [E7] in the chat identifies the job.
@@ -80,6 +81,16 @@ def small_talk(message: str, user: str) -> str | None:
     if found := _GREETING.match(message):
         return "You're welcome!" if found[1] else help_text(user)
     return None
+
+
+_FILLER = set("i we it its is was the a an one please meant mean for sorry yes yeah ok okay s".split())
+
+
+def picks_an_option(message: str, options: list[str]) -> bool:
+    """True if the message says nothing beyond naming a choice, e.g. 'I meant Apex Lifts'."""
+    said = set(re.findall(r"\w+", message.lower()))
+    names = set(re.findall(r"\w+", " ".join(options).lower()))
+    return bool(said & names) and not said - names - _FILLER
 
 
 class State(TypedDict, total=False):
@@ -210,10 +221,16 @@ def build_graph(services, mcp, checkpointer):
                  checked - started, time.perf_counter() - checked)
         pending = state.get("pending") or waiting
         jobs = [{k: j[k] for k in ("id", "title", "supplier", "history")} for j in listed]
-        intent = await providers.structured(
-            Intent, INTENT_PROMPT.format(today=settings.today(), jobs=json.dumps(jobs),
-                                         pending=json.dumps(pending) if pending else "none"), history)
-        data = intent.model_dump()
+        async def classify(open_question):
+            return (await providers.structured(
+                Intent, INTENT_PROMPT.format(
+                    today=settings.today(), jobs=json.dumps(jobs),
+                    pending=json.dumps(open_question) if open_question else "none"), history)).model_dump()
+
+        data = await classify(pending)
+        # a new request must not be swallowed by an older, still open question
+        if data["intent"] == "clarification" and pending and not picks_an_option(message, pending["options"]):
+            data = await classify(None)
         if data["intent"] == "clarification" and not pending:
             data["intent"] = "question"
         # a message with files is recorded with them, unless it is for a supplier draft
